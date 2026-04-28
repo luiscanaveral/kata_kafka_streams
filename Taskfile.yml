@@ -1,0 +1,179 @@
+version: '3'
+
+vars:
+  KAFKA_CORE_DIR: backend/kafka-core-producers-consumers
+  STREAMS_DIR: backend/kafka-streams-app
+  FLINK_DIR: backend/flink-app
+  BOOTSTRAP: localhost:9092
+
+tasks:
+
+  # ─── Infrastructure ───────────────────────────────────────────────────────────
+
+  infra:up:
+    desc: Start all infrastructure (Zookeeper, Kafka, Kafka UI, Schema Registry, Flink)
+    cmds:
+      - docker compose up -d
+    silent: false
+
+  infra:down:
+    desc: Stop and remove all infrastructure containers
+    cmds:
+      - docker compose down
+
+  infra:logs:
+    desc: Tail logs for all infrastructure services
+    cmds:
+      - docker compose logs -f
+
+  infra:status:
+    desc: Show status of all infrastructure containers
+    cmds:
+      - docker compose ps
+
+  infra:reset:
+    desc: Stop containers and remove volumes (wipes all Kafka data)
+    cmds:
+      - docker compose down -v
+
+  # ─── Kafka Topics ─────────────────────────────────────────────────────────────
+
+  topics:create:
+    desc: Create all required Kafka topics
+    cmds:
+      - docker exec kafka kafka-topics --create --if-not-exists --bootstrap-server {{.BOOTSTRAP}} --topic test-topic --partitions 3 --replication-factor 1
+      - docker exec kafka kafka-topics --create --if-not-exists --bootstrap-server {{.BOOTSTRAP}} --topic json-topic --partitions 3 --replication-factor 1
+      - docker exec kafka kafka-topics --create --if-not-exists --bootstrap-server {{.BOOTSTRAP}} --topic text-input --partitions 3 --replication-factor 1
+      - docker exec kafka kafka-topics --create --if-not-exists --bootstrap-server {{.BOOTSTRAP}} --topic word-count-output --partitions 3 --replication-factor 1
+      - docker exec kafka kafka-topics --create --if-not-exists --bootstrap-server {{.BOOTSTRAP}} --topic category-aggregates --partitions 3 --replication-factor 1
+      - docker exec kafka kafka-topics --create --if-not-exists --bootstrap-server {{.BOOTSTRAP}} --topic flink-word-count-output --partitions 3 --replication-factor 1
+      - docker exec kafka kafka-topics --create --if-not-exists --bootstrap-server {{.BOOTSTRAP}} --topic flink-json-output --partitions 3 --replication-factor 1
+
+  topics:list:
+    desc: List all Kafka topics
+    cmds:
+      - docker exec kafka kafka-topics --list --bootstrap-server {{.BOOTSTRAP}}
+
+  topics:describe:
+    desc: Describe all Kafka topics
+    cmds:
+      - docker exec kafka kafka-topics --describe --bootstrap-server {{.BOOTSTRAP}}
+
+  # ─── Build ────────────────────────────────────────────────────────────────────
+
+  build:core:
+    desc: Build the kafka-core-producers-consumers module
+    dir: '{{.KAFKA_CORE_DIR}}'
+    cmds:
+      - mvn clean package -q
+
+  build:streams:
+    desc: Build the kafka-streams-app module
+    dir: '{{.STREAMS_DIR}}'
+    cmds:
+      - mvn clean package -q
+
+  build:flink:
+    desc: Build the flink-app module (produces shaded fat JAR)
+    dir: '{{.FLINK_DIR}}'
+    cmds:
+      - mvn clean package -q
+
+  build:all:
+    desc: Build all modules
+    cmds:
+      - task: build:core
+      - task: build:streams
+      - task: build:flink
+
+  # ─── Kafka Core — Producers & Consumers ──────────────────────────────────────
+
+  core:producer:simple:
+    desc: Run SimpleProducer — sends 100 string messages to test-topic
+    dir: '{{.KAFKA_CORE_DIR}}'
+    cmds:
+      - mvn exec:java -Dexec.mainClass=com.example.kafka.SimpleProducer -q
+
+  core:producer:json:
+    desc: Run JsonProducer — sends 50 JSON product messages to json-topic
+    dir: '{{.KAFKA_CORE_DIR}}'
+    cmds:
+      - mvn exec:java -Dexec.mainClass=com.example.kafka.JsonProducer -q
+
+  core:consumer:
+    desc: Run SimpleConsumer — consumes messages from test-topic (Ctrl+C to stop)
+    dir: '{{.KAFKA_CORE_DIR}}'
+    cmds:
+      - mvn exec:java -Dexec.mainClass=com.example.kafka.SimpleConsumer -q
+
+  # ─── Kafka Streams ────────────────────────────────────────────────────────────
+
+  streams:wordcount:
+    desc: Run WordCountApp — reads from text-input, writes word counts to word-count-output
+    dir: '{{.STREAMS_DIR}}'
+    cmds:
+      - mvn exec:java -Dexec.mainClass=com.example.streams.WordCountApp -q
+
+  streams:category:
+    desc: Run CategoryAggregationApp — reads from json-topic, aggregates totals to category-aggregates
+    dir: '{{.STREAMS_DIR}}'
+    cmds:
+      - mvn exec:java -Dexec.mainClass=com.example.streams.CategoryAggregationApp -q
+
+  # ─── Flink ────────────────────────────────────────────────────────────────────
+
+  flink:submit:wordcount:
+    desc: Submit WordCountJob to the Flink cluster (reads text-input → flink-word-count-output)
+    dir: '{{.FLINK_DIR}}'
+    cmds:
+      - docker cp target/flink-app-1.0.0.jar flink-jobmanager:/opt/flink/upload/flink-app.jar
+      - docker exec flink-jobmanager flink run -c com.example.flink.WordCountJob /opt/flink/upload/flink-app.jar
+
+  flink:submit:passthrough:
+    desc: Submit PassthroughJob to the Flink cluster (reads json-topic → flink-json-output)
+    dir: '{{.FLINK_DIR}}'
+    cmds:
+      - docker cp target/flink-app-1.0.0.jar flink-jobmanager:/opt/flink/upload/flink-app.jar
+      - docker exec flink-jobmanager flink run -c com.example.flink.PassthroughJob /opt/flink/upload/flink-app.jar
+
+  flink:jobs:
+    desc: List running Flink jobs
+    cmds:
+      - docker exec flink-jobmanager flink list
+
+  flink:cancel:
+    desc: Cancel a Flink job by ID (usage — task flink:cancel JOB_ID=<id>)
+    cmds:
+      - docker exec flink-jobmanager flink cancel {{.JOB_ID}}
+
+  # ─── Consume output topics (for verification) ─────────────────────────────────
+
+  consume:word-count:
+    desc: Consume word-count-output topic (Kafka Streams output)
+    cmds:
+      - docker exec kafka kafka-console-consumer --bootstrap-server {{.BOOTSTRAP}} --topic word-count-output --from-beginning --property print.key=true
+
+  consume:category-aggregates:
+    desc: Consume category-aggregates topic (Kafka Streams output)
+    cmds:
+      - docker exec kafka kafka-console-consumer --bootstrap-server {{.BOOTSTRAP}} --topic category-aggregates --from-beginning --property print.key=true
+
+  consume:flink-word-count:
+    desc: Consume flink-word-count-output topic (Flink output)
+    cmds:
+      - docker exec kafka kafka-console-consumer --bootstrap-server {{.BOOTSTRAP}} --topic flink-word-count-output --from-beginning
+
+  consume:flink-json:
+    desc: Consume flink-json-output topic (Flink passthrough output)
+    cmds:
+      - docker exec kafka kafka-console-consumer --bootstrap-server {{.BOOTSTRAP}} --topic flink-json-output --from-beginning
+
+  # ─── Shortcuts ────────────────────────────────────────────────────────────────
+
+  setup:
+    desc: Full setup — start infra, wait for Kafka, create topics, build all modules
+    cmds:
+      - task: infra:up
+      - sleep 30
+      - task: topics:create
+      - task: build:all
